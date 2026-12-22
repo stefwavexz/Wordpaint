@@ -21,6 +21,7 @@ struct Processor : juce::AudioProcessor
     std::array<std::atomic<uint8_t>, numCells> cells {};
     std::array<std::atomic<float>, numCells> peaks {};
     std::atomic<double> playPpq { 0.0 };
+    std::atomic<float> mixAmt { 1.0f };
 
     std::vector<float> dry[2], wet[2], echo[2];
     juce::IIRFilter hp[2], lp[2];
@@ -89,7 +90,17 @@ struct Processor : juce::AudioProcessor
                 float x = in;
                 auto mix = [&](int k, float y) { x += gain[k] * (y - x); };
 
-                if (gain[Stutter] > 0) mix(Stutter, readAt(dry[c], onset[Stutter] + age[Stutter] % juce::jmax(1, slice)));
+                if (gain[Stutter] > 0)
+                {
+                    const int len = juce::jmax(1, slice), q = age[Stutter] % len, xf = (int) (sr * 0.006);
+                    float y = readAt(dry[c], onset[Stutter] + q);
+                    if (age[Stutter] >= len && q < xf)   // crossfade between repeats
+                    {
+                        const float t = q / (float) xf;
+                        y = y * t + readAt(dry[c], onset[Stutter] + len + q) * (1 - t);
+                    }
+                    mix(Stutter, y);
+                }
                 if (gain[Reverse] > 0)
                 {
                     const int p = age[Reverse] % juce::jmax(1, revLen);
@@ -124,7 +135,7 @@ struct Processor : juce::AudioProcessor
                 }
                 const float tail = readAt(echo[c], w - delay);
                 echo[c][(size_t) w] = x * gain[Throw] + tail * 0.45f;
-                buf.setSample(c, i, x + tail * 0.7f);
+                buf.setSample(c, i, in + mixAmt.load() * (x + tail * 0.7f - in));
             }
             for (int k = 0; k < NumFx; ++k) if (gain[k] > 0) ++age[k];
             w = (w + 1) % size;
@@ -134,10 +145,15 @@ struct Processor : juce::AudioProcessor
     void getStateInformation(juce::MemoryBlock& m) override
     {
         for (auto& c : cells) { const uint8_t v = c.load(); m.append(&v, 1); }
+        const float mv = mixAmt.load(); m.append(&mv, sizeof(mv));
     }
     void setStateInformation(const void* d, int n) override
     {
         for (int i = 0; i < juce::jmin(n, numCells); ++i) cells[(size_t) i] = static_cast<const uint8_t*>(d)[i];
+        if (n >= numCells + (int) sizeof(float))
+        {
+            float mv; std::memcpy(&mv, static_cast<const char*>(d) + numCells, sizeof(mv)); mixAmt = mv;
+        }
     }
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -160,17 +176,25 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
     const int left = 100, top = 110, lane = 34;
     juce::TextButton prev { "< 8 bars" }, next { "8 bars >" }, clear { "Clear page" };
 
+    juce::Slider mixSlider;
+
     Editor(Processor& pr) : AudioProcessorEditor(pr), p(pr)
     {
         for (auto* b : { &prev, &next, &clear }) addAndMakeVisible(b);
         prev.onClick = [this] { page = juce::jmax(0, page - 1); };
         next.onClick = [this] { page = juce::jmin(numCells / pageCells - 1, page + 1); };
         clear.onClick = [this] { for (int i = 0; i < pageCells; ++i) p.cells[(size_t) (page * pageCells + i)] = 0; };
+        addAndMakeVisible(mixSlider);
+        mixSlider.setRange(0.0, 100.0, 1.0);
+        mixSlider.setTextValueSuffix("% mix");
+        mixSlider.setValue(p.mixAmt.load() * 100.0, juce::dontSendNotification);
+        mixSlider.onValueChange = [this] { p.mixAmt = (float) mixSlider.getValue() / 100.0f; };
         setSize(880, top + lane * NumFx + 10);
         startTimerHz(30);
     }
     void resized() override
     {
+        mixSlider.setBounds(310, 8, 270, 24);
         prev.setBounds(600, 8, 80, 24); next.setBounds(685, 8, 80, 24); clear.setBounds(775, 8, 95, 24);
     }
     void timerCallback() override { repaint(); }
@@ -181,7 +205,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         const float cw = (getWidth() - left - 10) / (float) pageCells;
         g.setColour(juce::Colours::white);
         g.setFont(18.0f);
-        g.drawText("WordPaint   bars " + juce::String(page * 8 + 1) + "-" + juce::String(page * 8 + 8), 10, 8, 400, 24, juce::Justification::left);
+        g.drawText("WordPaint   bars " + juce::String(page * 8 + 1) + "-" + juce::String(page * 8 + 8), 10, 8, 290, 24, juce::Justification::left);
         g.setFont(13.0f);
         g.drawText("VOCAL", 10, 40, 80, 60, juce::Justification::centredLeft);
         for (int i = 0; i < pageCells; ++i)
