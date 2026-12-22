@@ -1,0 +1,13 @@
+name: Build VST3
+on: [push, workflow_dispatch]
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build
+      - run: cmake --build build --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WordPaint-Windows
+          path: build/WordPaint_artefacts/Release/VST3
